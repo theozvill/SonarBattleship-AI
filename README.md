@@ -1,74 +1,110 @@
-# Sonar Battleship
+# Sonar Battleship AI
 
-A variant of Battleship with silent moves and sonars, used for the Artificial Intelligence project.
-The project description (rules, classes, work to do) is in the PDF/Word document published with this code.
+An AI for a variant of Battleship with **silent moves and sonars**, written in Java. It plays by searching a game tree under partial information, with a time limit of 5 seconds per action.
+
+It was developed as a university project (Artificial Intelligence).
+
+> The game engine, the GUI, the belief state classes (`battleship.engine`, `battleship.belief`, `battleship.gui`) and the opponents (`BasicAI`, `RandomAI`) were provided with the course. **My work is `src/battleship/players/AI.java`.**
+
 It needs Java 11 or later and no external library.
 
 ## Running it
 
-**Eclipse:** File → Import… → General → *Existing Projects into Workspace* → *Select archive file* → choose the
-archive → Finish. Then right-click `battleship/Main.java` → Run As → Java Application.
-
-From a terminal:
+From a terminal, at the root of the project:
 
 ```
 javac -d bin $(find src -name "*.java")
 java -cp bin battleship.Main
 ```
 
-On Windows (PowerShell), compile with:
-`javac -d bin (Get-ChildItem -Recurse src -Filter *.java).FullName`
+On Windows (PowerShell), compile with: `javac -d bin (Get-ChildItem -Recurse src -Filter *.java).FullName`
 
-To play many games between two AIs without any display (here 100 games of your AI against BasicAI):
+In the game window, choose **Game → New game**, then select `AI` as a player. The other players are `Human`, `BasicAI` (a simple rule-based opponent) and `RandomAI`.
+
+To play many games between two AIs without any display (here 100 games of my AI against `BasicAI`):
 
 ```
 java -cp bin battleship.Arena AI BasicAI 100
 ```
 
-It reports the results and statistics about the time taken by your AI (mean, standard deviation, median,
-minimum, maximum, and number of actions over the time limit of 5 seconds). Options: `-csv times.csv` writes every
-time measure to a file (game, turn, player, time in ms, size of the belief state); `-limit 2000` changes the time
-limit used in the report.
+It reports the results and the time taken by the AI (mean, standard deviation, median, maximum, and number of actions over the time limit).
 
-## Rules
+## The game
 
-- Each player hides on his 7×7 grid a fleet (lengths 4, 3 and 2) and his **sonar boat** (length 2). Boats never
-  share a square.
-- On his turn, a player:
-  1. **may** move one of his undamaged boats (the sonar boat included) one square forward or backward along its
-     axis, onto free squares. The move is **silent**: the opponent never learns whether a boat moved;
-  2. **must** then **fire** a rocket at a square of the enemy grid (MISS, HIT or SUNK), or launch a **sonar**
-     centred on a square of the enemy grid: it shows which squares of the 3×3 area hold a boat (type and damage
-     are not shown).
-- A damaged boat can no longer move. A sunk boat is announced, and its squares are revealed.
-- A player can use his sonar as long as his sonar boat is afloat.
-- Each player sees where the opponent's rockets and sonars land on his grid, never the opponent's moves.
-- **Winning:** sink all the enemy boats, the sonar boat included. After 200 actions in total, the higher score
-  wins: 1 point per square hit, plus, for each boat sunk, a bonus equal to its length (+2 for the sonar boat). The
-  game is a draw if the scores are equal.
+- Each player hides on a 7×7 grid a fleet (lengths 4, 3 and 2) and a **sonar boat** (length 2).
+- On his turn, a player **may** move one of his undamaged boats one square along its axis (the move is **silent**: the opponent never learns about it), then **must** either fire a rocket at a square, or launch a sonar on a square, which shows which squares of the 3×3 area hold a boat.
+- A damaged boat can no longer move. A player can use his sonar as long as his sonar boat is afloat.
+- A player wins by sinking all the enemy boats. After 200 actions, the higher score wins.
 
-## The game window
+The AI does not know where the enemy boats are, and does not see the enemy moves. It has to reason on a **belief state**: the set of all the boards that are still compatible with what it has observed.
 
-- **Players** (Game → New game): Human, AI (your AI, `AI.java`), BasicAI (a simple rule-based opponent),
-  RandomAI. Two AIs can play against each other (Pause / Step).
-- **Your turn:** F / S / M choose the tool (Fire, Sonar, Move). With Move, click one of your boats, then a
-  highlighted square: the move is planned (shown in green); then fire or launch a sonar to end your turn.
-- **View → Show belief state** (Ctrl+B) colours the enemy grid with the probability that each square holds a boat,
-  and shows in purple the probability of the enemy sonar boat. **View → Reveal enemy ships** shows the real enemy
-  boats (for debugging).
-- At the end of a game, the log shows the mean, the standard deviation and the maximum of the time taken by your AI
-  to choose its actions, and the number of actions over 5 seconds.
+## How the AI plays
+
+### 1. Search: iterative Expectimax
+
+The game is modelled as an AND-OR tree:
+
+- **OR nodes**: the AI chooses an attack (rocket or sonar) that maximizes the expected value.
+- **Chance nodes**: the AI averages over every possible result of the attack (miss, hit, sunk, sonar readings), weighted by its exact probability in the belief state.
+
+The search is **iterative**: it uses an explicit stack instead of recursion, so it can stop immediately when the time budget runs out. It deepens step by step and always keeps the best action of the last completed depth. Between two of its turns, it also simulates the possible silent moves of the opponent (`BeliefState.predict()`).
+
+The maximum depth depends on the number of boards still possible: depth 1 above 600,000 boards, 3 above 120,000, 4 above 20,000, 5 above 2,000, 6 above 300, and 8 below. The time budget is 3.5 seconds, under the 5 seconds limit.
+
+### 2. Evaluation function
+
+At the leaves, the value is the estimated **number of turns left**, negated:
+
+```
+-((11 - hits) + log2(nStates) / 3.6) - (enemy sonar alive ? 0.6 : 0)
+```
+
+- `11 - hits` is the number of boat squares left to hit;
+- `log2(nStates) / 3.6` is the uncertainty left (about 3.6 bits are cleared per turn);
+- keeping the enemy sonar boat alive costs an extra 0.6 turn.
+
+A won position is worth 0. A small bonus encourages firing on squares likely to hold the enemy sonar boat.
+
+### 3. Pruning and move ordering
+
+- **Lossless pruning:** every value is at most 0, so a chance node stops as soon as its running sum falls below the best alternative already found.
+- **Most likely results first**, so this pruning triggers early.
+- **Rare results** (probability under 0.5%) are evaluated directly as leaves, with a penalty.
+- **Useless attacks are removed:** squares already hit, rockets that cannot hit anything, sonars on the border (a sonar one square inward always covers more), and attacks already tried from the same belief state.
+- **Shortlist:** inner nodes rank all attacks with a fast one-step evaluation and keep only the best 4, while keeping at least 2 sonars when the uncertainty is high. The root keeps the best 12.
+
+### 4. Transposition cache
+
+An LRU cache stores the value of the belief states already searched, so equivalent positions are not searched twice. It is bounded in number of entries and in total number of boards, to avoid running out of memory. At the end of each turn, only the entries of the chosen branch are kept, so the next turn starts from a deeper search.
+
+### 5. Opening
+
+On the first turn, when the number of possible boards is huge, the AI launches a sonar on the center of the grid (D4), which covers the largest area.
+
+### 6. Defense
+
+- **Placement:** the AI samples 400 random fleet placements, rejects the ones where the boats cannot move, and scores the others. It penalizes squares that are likely targets, the 3×3 center zone, boats touching each other, and dense 3×3 areas that a sonar would reveal. It picks randomly among the best 10%.
+- **Silent moves:** the AI predicts what the opponent believes about its board, builds a danger map from it, and moves a boat only if this lowers the risk of being hit by a clear margin. The sonar boat counts twice as much, because losing it makes the AI blind.
+
+## Results
+
+100 games against `BasicAI` (`java -cp bin battleship.Arena AI BasicAI 100`):
+
+| Wins | Losses | Draws | Mean time per action | Actions over 5 s |
+| ---- | ------ | ----- | -------------------- | ---------------- |
+| 97 | 3 | 0 | 1583,3 ms | 0 |
 
 ## Code layout
 
-| Package | Content |
-|---|---|
-| `battleship.engine` | The rules: `Config` (fixed rules), `Action`, `Board`, `Ship`, `Placement`, `Event`, `FireResult`, `Game` (the referee), `GameView` (what a player knows), `Knowledge` (a simple summary used by the display and BasicAI) |
-| `battleship.belief` | Belief states: `BeliefState`, `Result`, `Plans`, `StateSampler` (random states of a belief state), and internal classes |
-| `battleship.players` | `AI` (**your AI: the file to complete**), `AIPlayer` (connects your AI to the game and measures its time), `TimeStats` (time statistics), `BasicAI`, `RandomAI`, `Player`, `Players` |
-| `battleship.gui` | The game window |
-| `battleship` | `Main` (game window) and `Arena` (many games without display) |
+| Package / file | Content |
+| -------------- | ------- |
+| `battleship.players.AI` | **My AI**: the search, the evaluation, the placement and the silent moves |
+| `battleship.players` | `AIPlayer`, `BasicAI`, `RandomAI`, `TimeStats` (provided) |
+| `battleship.engine` | The rules of the game (provided) |
+| `battleship.belief` | Belief states (provided) |
+| `battleship.gui` | The game window (provided) |
+| `battleship` | `Main` (game window) and `Arena` (many games without display) (provided) |
 
-You must only modify `src/battleship/players/AI.java`. Your whole AI must be contained in the `AI` class (fields,
-methods and nested classes). A new `AI` object is created for each game. Each action must be chosen in less than
-5 seconds.
+## Author
+
+Théo Zoghbi: [github.com/theozvill](https://github.com/theozvill)
